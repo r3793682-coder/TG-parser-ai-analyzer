@@ -72,8 +72,7 @@ TelegramParser/
 
 1. Клонирование репозитория
 
-git clone https://github.com/r3793682-coder/TelegramParser.git
-cd TelegramParser
+git clone https://github.com/r3793682-coder/TG-parser-ai-analyzer.git
 
 2. Установка зависимостей
 
