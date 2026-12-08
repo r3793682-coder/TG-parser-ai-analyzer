@@ -1,0 +1,13 @@
+# секреты и личные данные
+*.session
+*.session-journal
+*.sqlite3
+*.log
+*.log.*
+database/*
+!database/.gitkeep
+tg_qr.png
+.env
+__pycache__/
+venv/
+.venv/
