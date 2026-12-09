@@ -1,11 +1,10 @@
-
-
 import asyncio
 import logging
 import os
 import re
 import sqlite3
 import subprocess
+from datetime import timezone
 from logging.handlers import RotatingFileHandler
 from getpass import getpass
 from pathlib import Path
@@ -115,6 +114,20 @@ def init_database():
     return conn
 
 
+def secure_permissions():
+    """Сессия даёт полный доступ к аккаунту, а database/ содержит личные данные:
+    закрываем их от других пользователей системы (700 для папок, 600 для файлов сессии)."""
+    try:
+        os.chmod(DATA_DIR, 0o700)
+        for p in DATA_DIR.iterdir():
+            if p.is_file():
+                os.chmod(p, 0o600)
+        os.chmod(DB_DIR, 0o700)
+    except OSError:
+        # например, общее хранилище Android не поддерживает chmod
+        log.warning("Не удалось выставить права на %s / %s", DATA_DIR, DB_DIR)
+
+
 # =====================================
 # CHAT LINK
 # =====================================
@@ -137,7 +150,7 @@ def get_chat_name(link):
     if parts[0] == "s":
         parts = parts[1:]
 
-    if not parts or parts[0].startswith("+") or parts[0] in ("c", "joinchat"):
+    if not parts or not parts[0] or parts[0].startswith("+") or parts[0] in ("c", "joinchat"):
         raise ValueError("Поддерживаются публичные ссылки на чаты")
 
     return parts[0].lstrip("@")
@@ -163,7 +176,18 @@ async def sign_in_2fa(client):
             print("[ERROR] Неверный пароль.")
 
 
-QR_PNG_PATH = Path(os.environ.get("TG_QR_PATH", "/storage/emulated/0/Download/tg_qr.png"))
+def _default_qr_path():
+    """На Android кладём QR в Download (чтобы выбрать из галереи), иначе в закрытую папку данных."""
+    download = Path("/storage/emulated/0/Download")
+    try:
+        if download.is_dir():
+            return download / "tg_qr.png"
+    except OSError:
+        pass
+    return DATA_DIR / "tg_qr.png"
+
+
+QR_PNG_PATH = Path(os.environ.get("TG_QR_PATH") or _default_qr_path())
 
 
 def save_qr_png(url):
@@ -445,16 +469,34 @@ async def resolve_user(client, entity, user_id):
 # PARSER
 # =====================================
 
-async def parse_chat(client, conn):
+async def ask_chats(client):
+    """Просит ссылки по одной, пока не придёт пустая строка.
+    Возвращает список (chat_name, entity)."""
+    chats = []
+    seen = set()
+
+    print("\nВставляй ссылки на чаты по одной.")
+    print("Пустая строка (просто Enter) — закончить ввод.")
 
     while True:
-        link = input("\nСсылка на чат: ").strip()
+        n = len(chats) + 1
+        link = input(f"\nСсылка на чат #{n} (пусто — готово): ").strip()
+
+        if not link:
+            if chats:
+                return chats
+            print("[ERROR] Нужна хотя бы одна ссылка.")
+            continue
 
         try:
             chat_name = get_chat_name(link)
+
+            if chat_name.lower() in seen:
+                print("[!] Этот чат уже добавлен.")
+                continue
+
             log.info("Ищу чат: %s", chat_name)
             entity = await client.get_entity(chat_name)
-            break
 
         except (
             UsernameInvalidError,
@@ -463,33 +505,32 @@ async def parse_chat(client, conn):
         ):
             log.warning("Чат не найден или недоступен: %s", link)
             print("[ERROR] Чат не найден или недоступен.")
+            continue
 
         except FloodWaitError as e:
             log.warning("FloodWait при поиске чата: %s сек", e.seconds)
             print(f"[WAIT] Подожди {e.seconds} секунд.")
+            continue
 
         except ValueError as e:
             print(f"[ERROR] {e}")
+            continue
 
-    user_id = get_user_id()
+        seen.add(chat_name.lower())
+        chats.append((chat_name, entity))
+        print(f"[OK] Добавлен: {chat_name}")
 
-    output_file = DB_DIR / f"{user_id}.txt"
 
-    if not output_file.exists():
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write(f"{user_id}\n\n")
-
+async def scan_chat(client, conn, entity, chat_name, user_id, output_file):
+    """Собирает сообщения одного пользователя из одного чата.
+    Возвращает (проверено, найдено новых, остановка_из_за_FloodWait)."""
     scanned = 0
     found = 0
+    flood_stop = False
     chat_id = entity.id
 
     log.info("Парсинг: чат=%s (id=%s), user_id=%s", chat_name, chat_id, user_id)
-
-    print("\n=== PARSING STARTED ===")
-    print(f"Чат: {chat_name}")
-    print(f"ID пользователя: {user_id}")
-    print(f"Результат: {output_file}")
-    print("========================\n")
+    print(f"\n--- Чат: {chat_name} ---")
 
     last_id = 0  # id последнего просмотренного сообщения (для продолжения после FloodWait)
 
@@ -542,7 +583,12 @@ async def parse_chat(client, conn):
                             continue
 
                         text = " ".join(message.message.split())
-                        date = message.date.astimezone().strftime("%d.%m.%Y")
+
+                        # Время храним в UTC (а не в часовом поясе телефона):
+                        # так график активности и оценка часового пояса не зависят
+                        # от настроек устройства.
+                        dt = message.date.astimezone(timezone.utc)
+                        date = dt.strftime("%d.%m.%Y %H:%M")
 
                         file.write(f"{text} ({date}) (группа: {chat_name})\n")
                         file.flush()
@@ -562,6 +608,7 @@ async def parse_chat(client, conn):
                         log.warning("FloodWait %s сек больше лимита, останавливаюсь", e.seconds)
                         print(f"\n[WAIT] Telegram просит подождать {e.seconds} сек. Это долго.")
                         print("Уже сохранённые сообщения останутся в файле, запусти позже.")
+                        flood_stop = True
                         break
 
                     log.warning("FloodWait при парсинге: %s сек, жду и продолжаю", e.seconds)
@@ -573,20 +620,61 @@ async def parse_chat(client, conn):
         print("\n[WAIT] Telegram ограничил запросы.")
         print(f"Ожидание: {e.seconds} секунд.")
         print("Уже сохранённые сообщения останутся в файле.")
+        flood_stop = True
 
     except Exception:
-        log.exception("Ошибка во время парсинга")
-        print("\n[ERROR] Парсинг прерван. Подробности в debug.log")
+        # Ошибка в одном чате не должна ломать остальные
+        log.exception("Ошибка во время парсинга чата %s", chat_name)
+        print(f"\n[ERROR] Чат {chat_name} прерван. Подробности в debug.log")
 
     finally:
         conn.commit()
 
-    log.info("Парсинг завершён: проверено=%d, найдено=%d", scanned, found)
+    log.info("Чат %s завершён: проверено=%d, найдено=%d", chat_name, scanned, found)
+    print(f"\nГотово: проверено {scanned}, найдено новых {found}")
+
+    return scanned, found, flood_stop
+
+
+async def parse_chat(client, conn):
+    chats = await ask_chats(client)
+    user_id = get_user_id()
+
+    output_file = DB_DIR / f"{user_id}.txt"
+
+    if not output_file.exists():
+        with open(output_file, "w", encoding="utf-8") as f:
+            f.write(f"{user_id}\n\n")
+
+    print("\n=== PARSING STARTED ===")
+    print(f"Чатов: {len(chats)}")
+    print(f"ID пользователя: {user_id}")
+    print(f"Результат: {output_file}")
+    print("========================")
+
+    total_scanned = 0
+    total_found = 0
+
+    for i, (chat_name, entity) in enumerate(chats, start=1):
+        print(f"\n[{i}/{len(chats)}]", end="")
+
+        scanned, found, flood_stop = await scan_chat(
+            client, conn, entity, chat_name, user_id, output_file
+        )
+
+        total_scanned += scanned
+        total_found += found
+
+        if flood_stop and i < len(chats):
+            print("\n[WAIT] Из-за ограничения Telegram остальные чаты пропущены. Запусти позже.")
+            break
 
     print("\n\n=== PARSING FINISHED ===")
-    print(f"Проверено сообщений: {scanned}")
-    print(f"Найдено новых: {found}")
+    print(f"Проверено сообщений: {total_scanned}")
+    print(f"Найдено новых: {total_found}")
     print(f"Файл: {output_file}")
+    print(f"\nГрафик активности: python activity.py {user_id}")
+    print(f"AI-анализ:         python analyze.py {user_id}")
 
 
 # =====================================
@@ -601,9 +689,11 @@ async def main():
 
     client = TelegramClient(SESSION_PATH, API_ID, API_HASH)
     conn = init_database()
+    secure_permissions()
 
     try:
         authorized = await authorize(client)
+        secure_permissions()   # файл сессии появляется только после подключения
 
         if not authorized:
             log.error("Авторизация не удалась")
